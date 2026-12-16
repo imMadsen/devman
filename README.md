@@ -24,7 +24,19 @@ VS Code is only needed for `devman new` and `devman code`. The other commands wo
 
 ## Install
 
-Clone this repository, then link the script into a folder on your `PATH`. From the repository folder:
+```sh
+curl -fsSL https://raw.githubusercontent.com/imMadsen/devman/master/install.sh | bash
+```
+
+Run it as your normal user, without `sudo`. It installs `devman` in your home folder, checks the requirements above, and guides you through anything that is missing, including the VS Code setting. You can [read the script](install.sh) first.
+
+To update, run the same command again.
+
+The base image is built the first time it is needed. To build it yourself, or to rebuild it after an update, run `devman build`.
+
+### Install from a clone
+
+To work on `devman` itself, clone this repository and link the script into a folder on your `PATH`. From the repository folder:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -33,7 +45,13 @@ ln -s "$PWD/devman" ~/.local/bin/devman
 
 Use a link rather than a copy: `devman` builds the base image from the `Containerfile` next to the script.
 
-The base image is built the first time it is needed. To build it yourself, run `devman build`.
+### Uninstall
+
+```sh
+rm -r ~/.local/bin/devman ~/.local/share/devman
+```
+
+This keeps your projects in `~/.devman`, as well as their containers and volumes.
 
 ## Usage
 
