@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# devman: one persistent podman container per project.
+# Projects live in ~/.devman/projects/<name>.
+#
+# Projects
+#   devman new [name] [--snapshot <snap>]
+#                          create a project (asks for a name) and open it in VS Code,
+#                          optionally starting from a snapshot
+#   devman ls              list all projects and their container status
+#   devman code [name]     open a project in VS Code, attached to its container
+#   devman sh [name]       open a shell in the project's container
+#   devman up [name]       create or start the container
+#   devman stop [name]     stop the container (everything is kept)
+#   devman rm [name]       remove the container (files and home volume are kept)
+#   devman nuke [name]     remove the container AND its home volume (files are kept)
+#   devman delete [name]   remove everything, including the project files (asks first)
+#
+# Snapshots (system packages + the home folder, not the project files)
+#   devman snapshot create <snap> [name]   save a project's container as a snapshot
+#   devman snapshot ls                     list snapshots (also: devman snapshots)
+#   devman snapshot rm <snap>              delete a snapshot
+#
+# Other
+#   devman build           rebuild the base image
+#
+# [name] can be left out when you are inside a project folder.
+#
+# Environment
+#   DEVMAN_HOME      where projects, snapshots and state live (default ~/.devman)
+#   DEVMAN_PROJECTS  projects folder (default $DEVMAN_HOME/projects)
+#
+# Aliases
+#   new       init, create             ls        list, ps
+#   code      attach, open             sh        ssh, shell, bash
+#   up        start                    stop      down
+#   rm        remove                   build     rebuild
+#   snapshot  snap                     snapshots snaps
+#   snapshot create  new, save         snapshot rm  remove, delete
+#   snapshot ls      list
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# Data lives apart from the script, so the script can itself be a project.
+DEVMAN_HOME="${DEVMAN_HOME:-$HOME/.devman}"
+PROJECTS_DIR="${DEVMAN_PROJECTS:-${devman_PROJECTS:-$DEVMAN_HOME/projects}}"
+SNAP_DIR="$DEVMAN_HOME/snapshots"   # one folder per snapshot: home.tar + meta
+STATE_DIR="$DEVMAN_HOME/state"      # <project>.snapshot = which snapshot a project uses
+# Image names and container labels keep the tool's old name (devman), so that
+# existing containers and snapshots still work.
+IMAGE=localhost/devman-base
+
+mkdir -p "$PROJECTS_DIR" "$SNAP_DIR" "$STATE_DIR"
+
+die() { echo "$*" >&2; exit 1; }
+
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }
+
+# Resolve the project name from the argument, or from the current folder.
+project() {
+  local n="${1:-}"
+  if [[ -z "$n" ]]; then
+    case "$PWD/" in
+      "$PROJECTS_DIR"/*/*)
+        n="${PWD#"$PROJECTS_DIR"/}"
+        n="${n%%/*}"
+        ;;
+      *) die "Not inside a project. Give a name (see 'devman ls') or create one with 'devman new'." ;;
+    esac
+  fi
+  [[ -d "$PROJECTS_DIR/$n" ]] || die "No project called '$n'. See 'devman ls'."
+  echo "$n"
+}
+
+cname()    { echo "dev-$1"; }
+snap_img() { echo "localhost/devman-snap-$1"; }
+snap_of()  { [[ -f "$STATE_DIR/$1.snapshot" ]] && cat "$STATE_DIR/$1.snapshot" || true; }
+snap_exists() { podman image exists "$(snap_img "$1")" && [[ -d "$SNAP_DIR/$1" ]]; }
+
+ensure_image() {
+  if ! podman image exists "$IMAGE"; then
+    echo "Base image not found, building it first..."
+    build
+  fi
+}
+
+build() {
+  podman build --build-arg UID="$(id -u)" -t "$IMAGE" "$SCRIPT_DIR"
+}
+
+up() {
+  local p="$1" n dir img snap conf
+  n="$(cname "$p")"
+  dir="$PROJECTS_DIR/$p"
+  conf="$dir/.devman"
+  [[ -d "$conf" ]] || conf="$dir/.devman"   # the old folder name still works
+  if podman container exists "$n"; then
+    podman start "$n" >/dev/null
+  else
+    snap="$(snap_of "$p")"
+    if [[ -n "$snap" ]]; then
+      snap_exists "$snap" || die "Project '$p' uses snapshot '$snap', which no longer exists.
+Remove $STATE_DIR/$p.snapshot to use the base image instead."
+      img="$(snap_img "$snap")"
+      # Seed the home volume from the snapshot, unless the project already has one
+      if ! podman volume exists "$n-home"; then
+        podman volume create "$n-home" >/dev/null
+        if [[ -f "$SNAP_DIR/$snap/home.tar" ]]; then
+          podman volume import "$n-home" "$SNAP_DIR/$snap/home.tar"
+        fi
+      fi
+    elif [[ -f "$conf/Containerfile" ]]; then
+      # Use a project-specific Containerfile if one exists
+      img="localhost/$n"
+      podman build --build-arg UID="$(id -u)" -t "$img" -f "$conf/Containerfile" "$conf"
+    else
+      ensure_image
+      img="$IMAGE"
+    fi
+    podman run -d \
+      --name "$n" \
+      --hostname "$p" \
+      --label devman.project="$p" \
+      --label devman.snapshot="$snap" \
+      --userns=keep-id \
+      -v "$dir":/workspace:Z \
+      -v "$n-home":/home/dev \
+      --pull=never \
+      "$img" sleep infinity >/dev/null
+  fi
+  echo "$p is running"
+}
+
+# Tell the Dev Containers extension which folder and user to use when attaching
+# to this container, so "Attach to Running Container" opens /workspace too.
+write_vscode_config() {
+  local n="$1" d
+  for d in "$HOME/.config/Code/User/globalStorage/ms-vscode-remote.remote-containers/nameConfigs" \
+           "$HOME/.var/app/com.visualstudio.code/config/Code/User/globalStorage/ms-vscode-remote.remote-containers/nameConfigs"; do
+    [[ -d "$(dirname "$d")" ]] || continue
+    mkdir -p "$d"
+    cat > "$d/$n.json" <<EOF
+{
+  "workspaceFolder": "/workspace",
+  "remoteUser": "dev"
+}
+EOF
+  done
+}
+
+open_code() {
+  local p="$1" n hex
+  n="$(cname "$p")"
+  up "$p"
+  write_vscode_config "$n"
+  # Podman container names have no leading slash (Docker's do), so don't add one.
+  hex="$(printf '{"containerName":"%s"}' "$n" | od -An -tx1 | tr -d ' \n')"
+  code --folder-uri "vscode-remote://attached-container+${hex}/workspace"
+}
+
+# ---------- snapshots ----------
+
+snapshot_create() {
+  local s="${1:-}" p n img dir
+  [[ -n "$s" ]] || die "Usage: devman snapshot create <snap> [project]"
+  valid_name "$s" || die "Snapshot names use lowercase letters, digits, - and _."
+  p="$(project "${2:-}")"
+  n="$(cname "$p")"
+  podman container exists "$n" || die "Project '$p' has no container yet. Run 'devman up $p' first."
+  img="$(snap_img "$s")"
+  dir="$SNAP_DIR/$s"
+
+  if podman image exists "$img" || [[ -d "$dir" ]]; then
+    read -rp "Snapshot '$s' already exists. Overwrite? [y/N] " ok
+    [[ "$ok" =~ ^[Yy]$ ]] || die "Cancelled."
+  fi
+
+  echo "Saving container $n..."
+  podman commit -q \
+    --change "LABEL devman.snapshot=$s" \
+    --change 'CMD ["sleep", "infinity"]' \
+    "$n" "$img" >/dev/null
+
+  echo "Saving home folder..."
+  mkdir -p "$dir"
+  podman volume export "$n-home" --output "$dir/home.tar.tmp"
+  mv "$dir/home.tar.tmp" "$dir/home.tar"
+  printf 'from=%s\ncreated=%s\n' "$p" "$(date '+%Y-%m-%d %H:%M')" > "$dir/meta"
+
+  echo "Snapshot '$s' created from '$p'. Use it with: devman new <name> --snapshot $s"
+}
+
+snapshot_ls() {
+  shopt -s nullglob
+  local dirs=("$SNAP_DIR"/*/) d s from created isize hsize
+  if (( ${#dirs[@]} == 0 )); then
+    echo "No snapshots yet. Create one with 'devman snapshot create <snap> [project]'."
+    return
+  fi
+  printf "%-20s %-20s %-17s %-9s %s\n" "SNAPSHOT" "FROM" "CREATED" "SYSTEM" "HOME"
+  for d in "${dirs[@]}"; do
+    s="$(basename "$d")"
+    from="$(sed -n 's/^from=//p' "$d/meta" 2>/dev/null)"
+    created="$(sed -n 's/^created=//p' "$d/meta" 2>/dev/null)"
+    if podman image exists "$(snap_img "$s")"; then
+      isize="$(podman image inspect -f '{{.Size}}' "$(snap_img "$s")" | numfmt --to=iec)"
+    else
+      isize="missing"
+    fi
+    hsize="$( [[ -f "$d/home.tar" ]] && du -h "$d/home.tar" | cut -f1 || echo "-")"
+    printf "%-20s %-20s %-17s %-9s %s\n" "$s" "${from:--}" "${created:--}" "$isize" "$hsize"
+  done
+}
+
+snapshot_rm() {
+  local s="${1:-}" img users f
+  [[ -n "$s" ]] || die "Usage: devman snapshot rm <snap>"
+  img="$(snap_img "$s")"
+  podman image exists "$img" || [[ -d "$SNAP_DIR/$s" ]] || die "No snapshot called '$s'."
+
+  users="$(podman ps -a --filter "label=devman.snapshot=$s" --format '{{.Names}}' | tr '\n' ' ')"
+  [[ -z "$users" ]] || die "Snapshot '$s' is used by: $users
+Remove those containers first (devman rm <project>)."
+
+  podman rmi "$img" >/dev/null 2>&1 || true
+  rm -rf "${SNAP_DIR:?}/$s"
+  # Projects that were created from it fall back to the base image next time
+  for f in "$STATE_DIR"/*.snapshot; do
+    [[ -f "$f" && "$(cat "$f")" == "$s" ]] && rm -f "$f"
+  done
+  echo "Snapshot '$s' deleted."
+}
+
+usage() {
+  awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
+}
+
+# ---------- commands ----------
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  new|init|create)
+    p=""; snap=""
+    while (( $# )); do
+      case "$1" in
+        --snapshot|-s) [[ -n "${2:-}" ]] || die "--snapshot needs a snapshot name"; snap="$2"; shift 2 ;;
+        --snapshot=*)  snap="${1#*=}"; shift ;;
+        -*)            die "Unknown option: $1" ;;
+        *)             p="$1"; shift ;;
+      esac
+    done
+    if [[ -n "$snap" ]]; then
+      snap_exists "$snap" || die "No snapshot called '$snap'. See 'devman snapshot ls'."
+    fi
+    while true; do
+      if [[ -z "$p" ]]; then
+        read -rp "Project name: " p
+      fi
+      if ! valid_name "$p"; then
+        echo "Use lowercase letters, digits, - and _ (must start with a letter or digit)."
+        p=""; continue
+      fi
+      if [[ -e "$PROJECTS_DIR/$p" ]]; then
+        echo "A project called '$p' already exists."
+        p=""; continue
+      fi
+      break
+    done
+    mkdir -p "$PROJECTS_DIR/$p"
+    if [[ -n "$snap" ]]; then
+      echo "$snap" > "$STATE_DIR/$p.snapshot"
+      echo "Created $PROJECTS_DIR/$p from snapshot '$snap'"
+    else
+      echo "Created $PROJECTS_DIR/$p"
+    fi
+    open_code "$p"
+    ;;
+
+  ls|list|ps)
+    shopt -s nullglob
+    dirs=("$PROJECTS_DIR"/*/)
+    if (( ${#dirs[@]} == 0 )); then
+      echo "No projects yet. Create one with 'devman new'."
+      exit 0
+    fi
+    printf "%-25s %-12s %s\n" "PROJECT" "CONTAINER" "SNAPSHOT"
+    for d in "${dirs[@]}"; do
+      p="$(basename "$d")"
+      status="$(podman container inspect -f '{{.State.Status}}' "$(cname "$p")" 2>/dev/null || echo "none")"
+      s="$(snap_of "$p")"
+      printf "%-25s %-12s %s\n" "$p" "$status" "${s:--}"
+    done
+    ;;
+
+  code|attach|open) open_code "$(project "${1:-}")" ;;
+  up|start) up "$(project "${1:-}")" ;;
+  sh|ssh|shell|bash)
+    p="$(project "${1:-}")"
+    up "$p" >/dev/null
+    podman exec -it "$(cname "$p")" bash
+    ;;
+  stop|down) podman stop "$(cname "$(project "${1:-}")")" >/dev/null && echo "stopped" ;;
+  rm|remove) podman rm -f "$(cname "$(project "${1:-}")")" >/dev/null && echo "container removed" ;;
+  nuke)
+    n="$(cname "$(project "${1:-}")")"
+    podman rm -f "$n" >/dev/null 2>&1 || true
+    podman volume rm "$n-home" >/dev/null 2>&1 || true
+    echo "container and home volume removed"
+    ;;
+  delete)
+    p="$(project "${1:-}")"
+    # Never delete the project this script is running from
+    [[ "$SCRIPT_DIR/" != "$(readlink -f "$PROJECTS_DIR/$p")/"* ]] \
+      || die "'$p' contains the devman script itself, so it can't be deleted with devman."
+    echo "This permanently deletes the container, its home volume and ALL files in"
+    echo "  $PROJECTS_DIR/$p"
+    read -rp "Type the project name to confirm: " confirm
+    [[ "$confirm" == "$p" ]] || die "Cancelled."
+    n="$(cname "$p")"
+    podman rm -f "$n" >/dev/null 2>&1 || true
+    podman volume rm "$n-home" >/dev/null 2>&1 || true
+    rm -f "$STATE_DIR/$p.snapshot"
+    # Files created inside the container may have odd ownership; let podman remove them.
+    podman unshare rm -rf "$PROJECTS_DIR/$p"
+    echo "deleted $p"
+    ;;
+
+  snapshot|snap)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      create|new|save) snapshot_create "$@" ;;
+      ls|list|"") snapshot_ls ;;
+      rm|remove|delete) snapshot_rm "$@" ;;
+      *)      die "Usage: devman snapshot create|ls|rm" ;;
+    esac
+    ;;
+  snapshots|snaps) snapshot_ls ;;
+
+  build|rebuild) build ;;
+
+  help|-h|--help|"") usage ;;
+  *) usage; exit 1 ;;
+esac
